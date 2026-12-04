@@ -3,6 +3,8 @@
 规则：
 - 一条消息中存在多个结果时，只取文本位置最靠前的第一个；
 - B 站支持完整视频链接、b23.tv 短链接、BV 号、AV 号；
+  完整链接允许站内语言前缀（如 /zh-Hans/video/BV.../、/en/video/av.../），
+  B 站会按分享端语言把该段插到路径里；
 - 抖音支持完整视频链接（douyin.com/video/<数字ID>）、
   v.douyin.com 短链接；图集（note）、直播、用户/合集页不识别；
 - 直播、番剧等非视频内容不识别。
@@ -13,6 +15,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass
+from urllib.parse import urlparse
 
 import aiohttp
 
@@ -23,13 +26,53 @@ log = logging.getLogger(__name__)
 
 _BVID = r"BV[0-9A-Za-z]{10}"
 
+# 语言前缀（如 zh-Hans / zh-Hant / en / pt）。按形状匹配而非枚举语种：
+# 新语种上线无需改代码，且后面还要求紧跟 video/<合法 ID>，不会放宽判定。
+_LOCALE_SEG = r"[A-Za-z]{2,4}(?:-[A-Za-z]{2,4})?"
+
+# 文本抽取用：允许语言前缀，使聊天里直接粘贴的语言前缀链接仍按
+# “完整链接”（优先级高于裸 BV/AV）参与“位置最靠前”的挑选。
 FULL_LINK_RE = re.compile(
-    rf"https?://(?:www\.|m\.)?bilibili\.com/video/({_BVID}|av\d+)\b",
+    rf"https?://(?:www\.|m\.)?bilibili\.com/"
+    rf"(?:{_LOCALE_SEG}/)?video/({_BVID}|av\d+)\b",
     re.IGNORECASE,
 )
 SHORT_LINK_RE = re.compile(r"https?://b23\.tv/[0-9A-Za-z]+", re.IGNORECASE)
 BV_ID_RE = re.compile(rf"\b({_BVID})\b")
 AV_ID_RE = re.compile(r"\bav(\d{1,15})\b", re.IGNORECASE)
+
+# 主站域名白名单：整值匹配（urlparse 的 hostname 已剥离端口），
+# 因此 evilbilibili.com 之类不会因后缀相同而通过。
+_BILI_HOSTS = frozenset({"bilibili.com", "www.bilibili.com", "m.bilibili.com"})
+
+# 单个路径段须是完整合法视频 ID，避免把 /video/foo 这类 404 路径当成视频
+_VIDEO_ID_SEG_RE = re.compile(rf"(?:{_BVID}|av\d{{1,15}})$", re.IGNORECASE)
+
+
+def video_id_from_url(url: str) -> str | None:
+    """从 B 站视频页 URL 取视频 ID；非视频页面返回 None。
+
+    只接受两种路径形状：<video>/<id> 与 <locale>/<video>/<id>，
+    其余（bangumi/play、opus、read、live、space 子域、首页等）一律 None。
+    查询串不参与判断（?p=1 等分享参数不影响）。
+    """
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return None
+    if (parsed.hostname or "").lower() not in _BILI_HOSTS:
+        return None
+    segments = [s for s in parsed.path.split("/") if s]
+    if len(segments) == 2:
+        head = segments
+    elif len(segments) == 3 and re.fullmatch(_LOCALE_SEG, segments[0]):
+        head = segments[1:]
+    else:
+        return None
+    if head[0].lower() != "video":
+        return None
+    return head[1] if _VIDEO_ID_SEG_RE.match(head[1]) else None
+
 
 # 抖音：仅普通视频页；note（图集）、live、user 等页面不识别
 DOUYIN_FULL_LINK_RE = re.compile(
@@ -118,6 +161,8 @@ async def expand_short_link(session: aiohttp.ClientSession,
 
     Location 头可能是相对路径（如 /video/BVxxx/?...），手动逐跳拼接会
     丢域名；交给 aiohttp 自动跟随重定向，resp.url 即绝对化的最终地址。
+    B 站会在最终地址里插入语言前缀（/zh-Hans/video/...），是否视频页
+    由调用方用 video_id_from_url 结构化判定。
     """
     try:
         async with session.get(url,
@@ -140,12 +185,12 @@ async def normalize_target(session: aiohttp.ClientSession,
         final_url = await expand_short_link(session, target.value)
         if final_url is None:
             return None
-        m = FULL_LINK_RE.search(final_url)
-        if m:
-            ident = m.group(1)
-            return (Target("bvid", ident, PLATFORM_BILIBILI)
-                    if ident.lower().startswith("bv")
-                    else Target("aid", ident.lower(), PLATFORM_BILIBILI))
+        # 结构化判定视频页（含多语言前缀），而非用文本抽取正则去套 URL
+        vid = video_id_from_url(final_url)
+        if vid:
+            return (Target("bvid", vid, PLATFORM_BILIBILI)
+                    if vid.lower().startswith("bv")
+                    else Target("aid", vid.lower(), PLATFORM_BILIBILI))
         dm = DOUYIN_FULL_LINK_RE.search(final_url)
         if dm:
             return Target("aweme", dm.group(1), PLATFORM_DOUYIN)
