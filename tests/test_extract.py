@@ -28,6 +28,15 @@ _REAL_SHORT_LINK_FINAL = (
     "&unique_k=LS4oo3L&up_id=15883143"
 )
 
+# 线上实际返回的最终地址（bili2233.cn/GDurjQm 的 302 终点，2026-12-14 实测）
+_REAL_BILI2233_FINAL = (
+    "https://www.bilibili.com/zh-Hans/video/BV1EZdnB8Egb?"
+    "buvid=XUBB6B1B237BCFE59B418EF9F1D6ABA7636AD"
+    "&from_spmid=united.player-video-detail.relatedvideo.0"
+    "&p=1&share_from=ugc&share_medium=android_i&share_plat=android"
+    "&unique_k=GDurjQm&up_id=515184489"
+)
+
 
 class VideoIdFromUrlTest(unittest.TestCase):
     """video_id_from_url：只认 <video>/<id> 与 <locale>/<video>/<id>。"""
@@ -126,6 +135,63 @@ class ExtractLocaleLinkTest(unittest.TestCase):
             "https://www.bilibili.com/zh-Hans/bangumi/play/ep123456"))
 
 
+class Bili2233ExtractTest(unittest.TestCase):
+    """bili2233.cn 短链：协议头可省略、统一规范化为 https，按短链优先级排序。"""
+
+    def test_forms_canonicalized_to_https(self):
+        cases = {
+            "https://bili2233.cn/GDurjQm": "https://bili2233.cn/GDurjQm",
+            "http://bili2233.cn/GDurjQm": "https://bili2233.cn/GDurjQm",
+            "bili2233.cn/GDurjQm": "https://bili2233.cn/GDurjQm",
+            # www 只作识别，请求统一走裸域名（www 子域 DNS 间歇解析失败）
+            "https://www.bili2233.cn/GDurjQm": "https://bili2233.cn/GDurjQm",
+            "http://www.bili2233.cn/GDurjQm": "https://bili2233.cn/GDurjQm",
+            "www.bili2233.cn/GDurjQm": "https://bili2233.cn/GDurjQm",
+            # 域名大小写不敏感转小写，短码大小写敏感原样保留
+            "BILI2233.CN/GDurjQm": "https://bili2233.cn/GDurjQm",
+            "看看 bili2233.cn/GDurjQm，真的好看": "https://bili2233.cn/GDurjQm",
+        }
+        for text, expected_url in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(
+                    extract_target(text),
+                    Target("url", expected_url, PLATFORM_BILIBILI))
+
+    def test_lookalike_domains_rejected(self):
+        cases = [
+            "https://evilbili2233.cn/GDurjQm",
+            "evilbili2233.cn/GDurjQm",
+            "https://bili2233.cn.evil.com/GDurjQm",
+            "https://bili2233.cn@evil.com/GDurjQm",
+            "https://sub.bili2233.cn/GDurjQm",
+            "https://xbili2233.cn/GDurjQm",
+            "ftp://bili2233.cn/GDurjQm",
+            "example.com/bili2233.cn/GDurjQm",
+            "bili2233.cn",
+            "bili2233.cn/",
+            "https://bili2233.cn/",
+        ]
+        for text in cases:
+            with self.subTest(text=text):
+                self.assertIsNone(extract_target(text))
+
+    def test_bare_b23_and_douyin_still_require_scheme(self):
+        # 本次放宽仅限 bili2233.cn，b23.tv / v.douyin.com 行为不变
+        self.assertIsNone(extract_target("b23.tv/LS4oo3L"))
+        self.assertIsNone(extract_target("v.douyin.com/abc123XYZ/"))
+
+    def test_position_ordering_with_other_links(self):
+        t = extract_target(
+            "bili2233.cn/GDurjQm 先 "
+            "https://www.douyin.com/video/1234567890123456789")
+        self.assertEqual(t, Target("url", "https://bili2233.cn/GDurjQm",
+                                   PLATFORM_BILIBILI))
+        t = extract_target(
+            "https://www.douyin.com/video/1234567890123456789 先 "
+            "bili2233.cn/GDurjQm")
+        self.assertEqual(t.platform, PLATFORM_DOUYIN)
+
+
 class _FakeRedirectResponse:
     """模拟 aiohttp 跟随重定向后的响应（只需 url / release / 上下文）。"""
 
@@ -208,6 +274,50 @@ class NormalizeTargetTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await normalize_target(
             session, Target("url", "https://v.douyin.com/note123/",
                             PLATFORM_DOUYIN)))
+
+    async def test_bili2233_real_short_link_normalized(self):
+        # 裸域名经 extract_target 抽取后必须以规范 https 地址请求：
+        # 假会话映射表只有 https 键，发出 http / 相对请求会 KeyError 暴露
+        raw = extract_target("看看 bili2233.cn/GDurjQm，")
+        self.assertEqual(raw, Target("url", "https://bili2233.cn/GDurjQm",
+                                     PLATFORM_BILIBILI))
+        session = _FakeSession(
+            {"https://bili2233.cn/GDurjQm": _REAL_BILI2233_FINAL})
+        target = await normalize_target(session, raw)
+        self.assertEqual(target, Target("bvid", "BV1EZdnB8Egb",
+                                        PLATFORM_BILIBILI))
+        self.assertEqual(session.requested,
+                         ["https://bili2233.cn/GDurjQm"])
+        self.assertEqual(target.cache_key,
+                         Target("bvid", "BV1EZdnB8Egb",
+                                PLATFORM_BILIBILI).cache_key)
+
+    async def test_bili2233_forms_requested_via_https(self):
+        cases = {
+            "http://bili2233.cn/GDurjQm": "https://bili2233.cn/GDurjQm",
+            "https://bili2233.cn/GDurjQm": "https://bili2233.cn/GDurjQm",
+            "www.bili2233.cn/GDurjQm": "https://bili2233.cn/GDurjQm",
+            "https://www.bili2233.cn/GDurjQm":
+                "https://bili2233.cn/GDurjQm",
+        }
+        for text, canonical in cases.items():
+            with self.subTest(text=text):
+                raw = extract_target(text)
+                self.assertEqual(raw.value, canonical)
+                session = _FakeSession({canonical: _REAL_BILI2233_FINAL})
+                target = await normalize_target(session, raw)
+                self.assertEqual(target, Target("bvid", "BV1EZdnB8Egb",
+                                                PLATFORM_BILIBILI))
+                self.assertEqual(session.requested, [canonical])
+
+    async def test_bili2233_non_video_redirect_rejected(self):
+        session = _FakeSession({
+            "https://bili2233.cn/novideo":
+                "https://www.bilibili.com/zh-Hans/bangumi/play/ep123456",
+        })
+        self.assertIsNone(await normalize_target(
+            session, Target("url", "https://bili2233.cn/novideo",
+                            PLATFORM_BILIBILI)))
 
     async def test_bvid_target_passthrough_unchanged(self):
         session = _FakeSession({})
